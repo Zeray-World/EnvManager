@@ -64,8 +64,8 @@ The repo contains two independent implementations — **use whichever you like**
 
 ### Launch
 
-- **Python edition**: double-click `py版\启动环境变量管理.bat`
-- **PowerShell edition**: double-click `bat版\启动环境变量管理.bat`
+- **Python edition**: double-click `py版/启动环境变量管理.bat`
+- **PowerShell edition**: double-click `bat版/启动环境变量管理.bat`
 
 Both launchers locate their interpreter themselves and print a clear message if it's missing — no flash-and-vanish.
 
@@ -264,7 +264,12 @@ After editing, trigger a broadcast from an elevated CMD, or just sign out and ba
 ## Project layout
 
 ```
-环境变量管理/
+EnvManager/
+├── README.md                       Documentation (English)
+├── LICENSE                         MIT
+├── 截图/
+│   ├── 主界面.png                   Result: main window
+│   └── 添加对话框.png               Result: add dialog
 ├── py版/
 │   ├── env_manager.py              Main program (Python 3.8+ / tkinter)
 │   ├── 启动环境变量管理.bat          Launcher (finds py / pythonw)
