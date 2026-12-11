@@ -23,7 +23,7 @@ Installing Python, setting up Java, using Node — that one line in every tutori
 | **Layout** | Two separate small windows, user and system split apart | **One merged list**, everything at a glance |
 | **Finding things** | Scroll by hand; dozens of Path entries eyeballed | **Type to filter instantly**, by name or value |
 | **Understanding** | No idea what's safe to delete | **Built-ins are labeled**, risky actions double-confirm |
-| **Recovering from a mistake** | No guidance | Every action confirms; **it warns you to back up Path** |
+| **Recovering from a mistake** | No guidance | Every write is **auto-backed up**, and **↶ 还原上次** undoes the last change in one click |
 | **When the tool won't launch** | Dead end | Built-in **"manual how-to"** covering three official methods |
 
 **You don't need to know what an environment variable is.** Open it and you get a table: user/system on the left, variable name in the middle, value on the right. To add, click "＋ 添加". To change, select a row and click "修改值". Then click "应用".
@@ -82,7 +82,7 @@ The list has four columns — Scope / Type / Name / Value:
 - **名称 (Name)** — the variable name
 - **值 (Value)** — the variable content
 
-The footer holds `＋ 添加` (Add), `修改值` (Edit value), `删除` (Delete), with `应用` (Apply) on the right.
+The footer holds `＋ 添加` (Add), `修改值` (Edit value), `删除` (Delete), `↶ 还原上次` (Undo last), with `应用` (Apply) on the right.
 
 ![Add dialog](截图/添加对话框.png)
 
@@ -106,7 +106,7 @@ C:\Users\...\Python312
 - Plain values (no semicolons, e.g. `JAVA_HOME`) display unchanged
 
 The UI itself is in Chinese. Control reference: 作用域=Scope, 类型=Type, 名称=Name, 值=Value,
-＋添加=Add, 修改值=Edit value, 删除=Delete, 应用=Apply, 筛选=Filter,
+＋添加=Add, 修改值=Edit value, 删除=Delete, 还原上次=Undo last, 应用=Apply, 筛选=Filter,
 以管理员身份重启=Restart as administrator, 手动添加教程=Manual how-to.
 
 ### Common tasks
@@ -117,6 +117,7 @@ The UI itself is in Chinese. Control reference: 作用域=Scope, 类型=Type, �
 | **Add** | Click ＋ 添加 → enter name and value → pick scope → OK |
 | **Edit** | Select a row → 修改值 (Edit value) → change it → OK |
 | **Delete** | Select a row → 删除 (Delete) → confirm |
+| **Undo the last change** | Click ↶ 还原上次 (Undo last) → confirm → click 应用 (Apply). Restores the previous value of that variable — or deletes it if it didn't exist before |
 | **Reveal a path** | Right-click the row → "打开文件所在位置" (open file location); invalid paths are reported |
 | **Change a system variable** | Requires admin — click "以管理员身份重启" (restart as administrator) in the top-right |
 | **Read the manual tutorial** | Click "手动添加教程" in the top-right |
@@ -127,10 +128,35 @@ The UI itself is in Chinese. Control reference: 作用域=Scope, 类型=Type, �
 
 Several guards around dangerous operations:
 
+- **Every write is backed up first** — before anything touches the registry, the variable's old value is snapshotted into a readable JSON history (up to 200 entries), so any mistake is one click away from being undone. See [Backup & undo](#backup--undo) below
+- **Sanity checks before writing** — an empty value is rejected outright; a `Path` that no longer contains any Windows system directory triggers a strong warning (usually means you deleted a critical entry), and you must explicitly insist to proceed
 - **System-level variables require a second confirmation** — editing or deleting a system variable shows a dialog naming exactly what changes
 - **Built-in variables get an extra warning** — `Path`, `SystemRoot`, and friends are tagged "内置" (built-in); deleting them requires two consecutive confirmations
 - **Non-admin cannot write system variables** — blocked in the UI rather than failing after the fact
 - **The system is notified** — calls `SendMessageTimeout` to broadcast `WM_SETTINGCHANGE`, the same thing `setx` does
+
+### Backup & undo
+
+Editing `Path` wrongly is a *"every system command stops working"*-level accident, so both editions keep an automatic rollback path:
+
+1. **Before each write**, the variable's previous value is recorded as one readable JSON entry:
+   ```json
+   {
+     "time": "2026-12-11 10:00:00",
+     "name": "Path",
+     "scope": "system",
+     "action": "set",
+     "existed": true,
+     "value": "C:\\Windows\\system32;..."
+   }
+   ```
+   `existed: false` means the variable didn't exist before — undoing deletes it instead of restoring garbage
+2. The history is capped at **200 entries** (oldest drop off automatically)
+3. Click **↶ 还原上次** (Undo last) to revert the most recent change, then click 应用 (Apply) to make the revert take effect
+4. In the Python edition the backup file lives in `py版\backup\` **plus a mirror copy in `%LOCALAPPDATA%\EnvManagerPy\`** — deleting the script folder doesn't take your backups down with it
+
+> Backups record single-variable snapshots, not whole registry hives — the file stays small forever.
+> If the backup file can't be written, **the registry write is aborted** — the tool refuses to modify anything it can't roll back.
 
 ---
 
@@ -273,14 +299,14 @@ EnvManager/
 ├── py版/
 │   ├── env_manager.py              Main program (Python 3.8+ / tkinter)
 │   ├── 启动环境变量管理.bat          Launcher (finds py / pythonw)
-│   └── desktop.ini                 Folder icon (Windows only)
+│   └── backup/                     ← created at runtime; your write history (not in the repo)
 └── bat版/
     ├── env-manager.ps1             Main program (PowerShell 5.1 + WinForms)
-    ├── 启动环境变量管理.bat          Launcher
-    └── desktop.ini                 Folder icon
+    └── 启动环境变量管理.bat          Launcher
 ```
 
-> `desktop.ini` only gives the folder a custom icon in Explorer — **deleting it has no effect on the program**.
+> `desktop.ini` files only give folders a custom icon in Explorer; they carry machine-specific
+> paths, so they are not committed. **The program runs fine without them.**
 
 ---
 

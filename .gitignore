@@ -1,0 +1,33 @@
+# ========== 作者自用的操作清单 ==========
+项目名与About文案.md
+
+# ========== Python 缓存 ==========
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+ENV/
+
+# ========== 运行时产物 ==========
+*.log
+*.tmp
+~$*
+
+# ========== 编辑器 / 系统 ==========
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# desktop.ini 只是文件夹图标配置，且内含本机绝对路径
+# 别人 clone 后那个路径不存在，图标本来也用不上，索性不提交
+desktop.ini
+
+# ========== 备份历史（运行时数据，不上传）==========
+backup/
+py版/backup/
+bat版/backup/

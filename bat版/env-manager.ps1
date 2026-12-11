@@ -38,6 +38,124 @@ public static extern System.IntPtr SendMessage(System.IntPtr hWnd, int msg, Syst
 $Script:RegMachineSub = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
 $Script:RegUserSub = 'Environment'
 
+# ---------------- 备份 / 还原 ----------------
+# 写环境变量（尤其 Path）出错就是「系统命令全失效」级别的事故，
+# 所以每次真正写注册表之前，先把「这个变量原来的值」记成一条可读的 JSON。
+# 备份只记单条变量的原值，不导出整个注册表项，避免备份目录爆炸。
+$Script:BackupDir = Join-Path $PSScriptRoot 'backup'
+$Script:BackupFile = Join-Path $Script:BackupDir 'env-history.json'
+$Script:BackupKeep = 200      # 最多留多少条历史
+
+function Get-VarBackupList {
+    try {
+        if (-not (Test-Path -LiteralPath $Script:BackupFile)) { return @() }
+        $txt = Get-Content -LiteralPath $Script:BackupFile -Raw -Encoding UTF8
+        if ([string]::IsNullOrWhiteSpace($txt)) { return @() }
+        $data = $txt | ConvertFrom-Json
+        if ($null -eq $data) { return @() }
+        return @($data)
+    } catch { return @() }
+}
+
+function Save-VarBackup {
+    <#  记录一条「修改前」的快照。
+        Existed=$false 表示这个变量原本不存在（还原时应删掉）。 #>
+    param([string]$Name, [string]$Scope, [string]$Action)
+
+    $old = Get-OneVar -Name $Name -Scope $Scope
+    $entry = [pscustomobject]@{
+        time    = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+        name    = $Name
+        scope   = $Scope
+        action  = $Action
+        existed = [bool]$old
+        value   = if ($old) { [string]$old.Value } else { '' }
+    }
+
+    $list = @(Get-VarBackupList)
+    $list = @($entry) + $list
+    if ($list.Count -gt $Script:BackupKeep) {
+        $list = $list[0..($Script:BackupKeep - 1)]
+    }
+    try {
+        if (-not (Test-Path -LiteralPath $Script:BackupDir)) {
+            New-Item -ItemType Directory -Force -Path $Script:BackupDir | Out-Null
+        }
+        ($list | ConvertTo-Json -Depth 4) | Set-Content -LiteralPath $Script:BackupFile -Encoding UTF8
+        return $true
+    } catch {
+        # 备份失败必须阻断后续写入，否则等于没有备份
+        throw "备份原始值失败，已中止：$($_.Exception.Message)"
+    }
+}
+
+function Test-PathValueSane {
+    <#  写入前的最后一道闸：Path 被整值覆盖成空、或丢掉系统关键目录，
+        就是「所有命令都找不到」级别的事故。返回 $false 表示已拦下。 #>
+    param([string]$Name, [string]$Value)
+
+    if ([string]::IsNullOrWhiteSpace($Value)) {
+        [System.Windows.Forms.MessageBox]::Show(
+            "变量「$Name」的值是空的，已拒绝写入。`n`n把 Path 之类的变量写成空值，" +
+            "会让系统命令大范围失效。确实需要空值请改用【删除】。",
+            '已拦截', 'OK', 'Warning') | Out-Null
+        return $false
+    }
+
+    if ($Name -ine 'Path') { return $true }
+
+    $items = @($Value -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($items.Count -eq 0) {
+        [System.Windows.Forms.MessageBox]::Show(
+            "Path 里一条非空路径都没有，已拒绝写入。", '已拦截', 'OK', 'Warning') | Out-Null
+        return $false
+    }
+
+    # 关键目录：正常 Path 必然含至少一个（系统目录或 System32）
+    $hasSystem = $false
+    foreach ($p in $items) {
+        if ($p -match '%(SystemRoot|windir|SystemDrive)%' -or
+            $p -match '[\\/]Windows[\\/](System32|System)?$' -or
+            $p -match '^[A-Za-z]:[\\/]Windows') {
+            $hasSystem = $true
+            break
+        }
+    }
+    if (-not $hasSystem) {
+        $r = [System.Windows.Forms.MessageBox]::Show(
+            "新的 Path 里找不到 Windows 系统目录（如 %SystemRoot%\system32）。`n`n" +
+            "这通常意味着你误删了关键条目，写进去之后很多系统命令会直接失效。`n`n" +
+            "原值已备份，可以用【还原上次】撤回。`n`n仍要写入吗？",
+            'Path 缺少系统目录', 'YesNo', 'Warning')
+        return ($r -eq 'Yes')
+    }
+    return $true
+}
+
+function Undo-LastVarChange {
+    <#  还原最近一次改动。返回一条说明字符串。 #>
+    $list = @(Get-VarBackupList)
+    if ($list.Count -eq 0) { return $null }
+
+    $last = $list[0]
+    $rest = @()
+    if ($list.Count -gt 1) { $rest = $list[1..($list.Count - 1)] }
+
+    if ($last.existed) {
+        Write-EnvVar -Name $last.name -Value $last.value -Scope $last.scope
+    } else {
+        Remove-EnvVar -Name $last.name -Scope $last.scope
+    }
+
+    # 只有还原成功才把它从历史里去掉
+    try {
+        ($rest | ConvertTo-Json -Depth 4) | Set-Content -LiteralPath $Script:BackupFile -Encoding UTF8
+    } catch { }
+    Send-EnvChanged
+    $what = if ($last.existed) { "恢复为原来的值" } else { "删掉（原本不存在）" }
+    return "[$($last.time)] $($last.scope) 变量 $($last.name) 已$what"
+}
+
 # Windows 自带的变量（对它们做修改/删除会额外警告）
 $Script:BuiltinNames = @(
     'Path', 'PATHEXT', 'ComSpec', 'OS', 'WinDir', 'SystemRoot', 'SystemDrive', 'TEMP', 'TMP',
@@ -156,11 +274,14 @@ function Set-CueText {
 }
 
 function Write-EnvVar {
-    param([string]$Name, [string]$Value, [string]$Scope)
+    param([string]$Name, [string]$Value, [string]$Scope, [switch]$SkipBackup)
 
     if ($Scope -eq '系统' -and -not $Script:IsAdmin) {
         throw '修改系统变量需要管理员权限，请点右上角“以管理员身份重启”。'
     }
+    # 先备份原始值（失败就抛，绝不带着「没有备份」继续写）
+    if (-not $SkipBackup) { Save-VarBackup -Name $Name -Scope $Scope -Action 'set' }
+
     $key = (Get-ScopeRoot $Scope).OpenSubKey((Get-ScopeSub $Scope), $true)
     if (-not $key) { throw '无法打开注册表项（可能缺少权限）。' }
     try {
@@ -177,10 +298,11 @@ function Write-EnvVar {
 }
 
 function Remove-EnvVar {
-    param([string]$Name, [string]$Scope)
+    param([string]$Name, [string]$Scope, [switch]$SkipBackup)
     if ($Scope -eq '系统' -and -not $Script:IsAdmin) {
         throw '删除系统变量需要管理员权限，请点右上角“以管理员身份重启”。'
     }
+    if (-not $SkipBackup) { Save-VarBackup -Name $Name -Scope $Scope -Action 'delete' }
     $key = (Get-ScopeRoot $Scope).OpenSubKey((Get-ScopeSub $Scope), $true)
     if (-not $key) { throw '无法打开注册表项（可能缺少权限）。' }
     try { $key.DeleteValue($Name, $false) } finally { $key.Close() }
@@ -930,6 +1052,14 @@ function New-MainForm {
     Set-FlatButton $btnDel $Script:ColorBg $Script:ColorDanger
     $footer.Controls.Add($btnDel)
 
+    # 还原上一次改动：改错 Path 时的唯一退路
+    $btnUndo = New-Object System.Windows.Forms.Button
+    $btnUndo.Text = '↶ 还原上次'
+    $btnUndo.Size = New-Object System.Drawing.Size(104, 38)
+    $btnUndo.Location = New-Object System.Drawing.Point(316, 12)
+    Set-FlatButton $btnUndo $Script:ColorBg $Script:ColorWarn
+    $footer.Controls.Add($btnUndo)
+
     $btnApply = New-Object System.Windows.Forms.Button
     $btnApply.Text = '应用'
     $btnApply.Size = New-Object System.Drawing.Size(88, 38)
@@ -941,8 +1071,8 @@ function New-MainForm {
     $status = New-Object System.Windows.Forms.Label
     $status.Text = '输入关键字可搜索；选中一行可修改或删除。'
     $status.AutoSize = $false
-    $status.Size = New-Object System.Drawing.Size(430, 24)
-    $status.Location = New-Object System.Drawing.Point(330, 12)
+    $status.Size = New-Object System.Drawing.Size(400, 24)
+    $status.Location = New-Object System.Drawing.Point(432, 12)
     $status.Anchor = 'Top,Left'
     $status.ForeColor = $Script:ColorSub
     $status.TextAlign = 'MiddleLeft'
@@ -951,7 +1081,7 @@ function New-MainForm {
     $count = New-Object System.Windows.Forms.Label
     $count.Text = ''
     $count.AutoSize = $true
-    $count.Location = New-Object System.Drawing.Point(330, 38)
+    $count.Location = New-Object System.Drawing.Point(432, 38)
     $count.ForeColor = $Script:ColorMuted
     $footer.Controls.Add($count)
 
@@ -964,16 +1094,17 @@ function New-MainForm {
     $Script:BtnEdit = $btnEdit
     $Script:BtnDel = $btnDel
 
-    # ---- 事件 ----
+    # 事件 ----
     $btnAdd.Add_Click({
             $r = Show-VarDialog -Title '添加环境变量'
             if ($null -eq $r) { return }
             try {
+                if (-not (Test-PathValueSane -Name $r.Name -Value $r.Value)) { return }
                 $exist = Get-OneVar -Name $r.Name -Scope $r.Scope
                 if ($exist) {
                     $msg = "变量「$($r.Name)」已存在（$($r.Scope)级，当前值：$($exist.Value)）。`n`n要用新值覆盖吗？"
                     if ($r.Name -ieq 'Path') {
-                        $msg = "「Path」已存在。直接覆盖会丢失原有的所有路径条目！`n`n确定要覆盖整个 Path 吗？"
+                        $msg = "「Path」已存在。直接覆盖会丢失原有的所有路径条目！`n`n确定要覆盖整个 Path 吗？`n`n（覆盖前的原值已自动备份，可用【还原上次】撤回）"
                     }
                     if ([System.Windows.Forms.MessageBox]::Show($msg, '已存在', 'YesNo', 'Warning') -ne 'Yes') { return }
                 }
@@ -1000,6 +1131,7 @@ function New-MainForm {
             }
             $r = Show-VarDialog -Title '修改变量值' -NameValue $sel.Name -NameReadOnly -ValueValue $sel.Value -ScopeValue $sel.Scope
             if ($null -eq $r) { return }
+            if (-not (Test-PathValueSane -Name $r.Name -Value $r.Value)) { return }
             if ($r.Scope -eq '系统') {
                 $extra = ''
                 if ($sel.Kind -eq '系统内置') { $extra = '注意：这是 Windows 内置变量，改错可能导致系统或程序无法正常运行。' }
@@ -1068,6 +1200,29 @@ function New-MainForm {
         })
     $miEdit.Add_Click({ $Script:BtnEdit.PerformClick() })
     $miDel.Add_Click({ $Script:BtnDel.PerformClick() })
+
+    $btnUndo.Add_Click({
+            $list = @(Get-VarBackupList)
+            if ($list.Count -eq 0) {
+                Show-Tip '没有可还原的记录（还没改过任何变量）。' $Script:ColorWarn
+                return
+            }
+            $last = $list[0]
+            $what = if ($last.existed) {
+                "把 $($last.scope) 变量「$($last.name)」恢复成原来的值：`n`n$($last.value)"
+            } else {
+                "删除 $($last.scope) 变量「$($last.name)」（这次改动前它本来不存在）"
+            }
+            $msg = "将要还原 [$($last.time)] 的那次改动（$($last.action)）：`n`n$what`n`n继续吗？"
+            if ([System.Windows.Forms.MessageBox]::Show($msg, '还原上次改动', 'YesNo', 'Question') -ne 'Yes') { return }
+            try {
+                $info = Undo-LastVarChange
+                Update-Grid $Script:SearchBox.Text
+                Mark-Dirty "已还原：$info —— 点【应用】让它生效"
+            } catch {
+                [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '还原失败', 'OK', 'Error') | Out-Null
+            }
+        })
 
     $grid.Add_CellMouseDown({
             if ($_.Button -ne [System.Windows.Forms.MouseButtons]::Right) { return }

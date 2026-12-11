@@ -12,10 +12,12 @@
 """
 
 import ctypes
+import json
 import os
 import re
 import subprocess
 import sys
+import time
 import winreg
 
 import tkinter as tk
@@ -25,6 +27,16 @@ from tkinter import ttk, messagebox
 
 REG_MACHINE_SUB = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
 REG_USER_SUB = "Environment"
+
+# 备份文件跟着脚本走，不写死绝对路径；删掉脚本目录等于备份一起丢，
+# 所以这里额外往 %LOCALAPPDATA% 也留一份。
+_APP_DIR = os.path.dirname(os.path.abspath(__file__))
+BACKUP_DIR = os.path.join(_APP_DIR, "backup")
+BACKUP_FILE = os.path.join(BACKUP_DIR, "env-history.json")
+BACKUP_MIRROR = os.path.join(
+    os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+    "EnvManagerPy", "env-history.json")
+BACKUP_KEEP = 200
 
 BUILTIN_NAMES = {
     "path", "pathext", "comspec", "os", "windir", "systemroot", "systemdrive",
@@ -189,9 +201,134 @@ def find_one(name, scope):
     return None
 
 
-def write_var(name, value, scope):
+# ---------------- 备份 / 还原 ----------------
+# 写环境变量（尤其 Path）出错就是「系统命令全失效」级别的事故。
+# 每次真正写注册表之前，先把「这个变量原来的值」记一条可读的 JSON。
+
+def load_backup_history():
+    """读历史（新的在前）。文件坏了就当空历史，不阻塞主流程。"""
+    for p in (BACKUP_FILE, BACKUP_MIRROR):
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                return data
+        except (OSError, ValueError):
+            continue
+    return []
+
+
+def _save_backup_history(rows):
+    rows = rows[:BACKUP_KEEP]
+    text = json.dumps(rows, ensure_ascii=False, indent=2)
+    ok = False
+    for p in (BACKUP_FILE, BACKUP_MIRROR):
+        try:
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(text)
+            ok = True
+        except OSError:
+            continue
+    if not ok:
+        raise OSError("备份文件写入失败（程序和镜像目录都写不进去），已中止写入")
+
+
+def read_raw_value(name, scope):
+    """直接读单个值（不枚举整张表）。备份用，比 read_all() 快几个数量级。"""
+    try:
+        key = winreg.OpenKey(scope_root(scope), scope_sub(scope), 0, winreg.KEY_READ)
+    except OSError:
+        return None
+    try:
+        data, _typ = winreg.QueryValueEx(key, name)
+    except OSError:
+        return None
+    finally:
+        winreg.CloseKey(key)
+    if isinstance(data, bytes):
+        try:
+            data = data.decode("mbcs", "replace")
+        except Exception:
+            data = repr(data)
+    return str(data)
+
+
+def save_var_backup(name, scope, action):
+    """记录一条修改前快照。existed=False 表示原本不存在（还原时应删掉）。"""
+    old = read_raw_value(name, scope)
+    entry = {
+        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "name": name,
+        "scope": scope,
+        "action": action,
+        "existed": old is not None,
+        "value": old if old is not None else "",
+    }
+    rows = load_backup_history()
+    rows.insert(0, entry)
+    _save_backup_history(rows)
+    return entry
+
+
+def undo_last_change():
+    """还原最近一次改动。返回说明文本；没有记录时返回 None。"""
+    rows = load_backup_history()
+    if not rows:
+        return None
+    last, rest = rows[0], rows[1:]
+    if last.get("existed"):
+        write_var(last["name"], last.get("value", ""), last["scope"], skip_backup=True)
+    else:
+        try:
+            delete_var(last["name"], last["scope"], skip_backup=True)
+        except OSError:
+            pass      # 本来就不存在，删失败无所谓
+    _save_backup_history(rest)
+    return "[%s] %s 变量 %s 已%s" % (
+        last.get("time", ""), last.get("scope", ""), last.get("name", ""),
+        "恢复为原来的值" if last.get("existed") else "删掉（原本不存在）")
+
+
+def check_path_value_sane(name, value):
+    """写入前最后一道闸：Path 被写成空、或丢掉系统目录 = 命令全失效。
+    返回 (ok, 提示文本)；ok=False 表示应拦截。"""
+    if not (value or "").strip():
+        return False, f"变量「{name}」的值是空的，已拒绝写入。\n\n把 Path 之类写成空值会让系统命令大范围失效；确实要空值请改用【删除】。"
+
+    if name.lower() != "path":
+        return True, ""
+
+    items = [x for x in value.split(";") if x.strip()]
+    if not items:
+        return False, "Path 里一条非空路径都没有，已拒绝写入。"
+
+    has_system = False
+    for p in items:
+        low = p.strip().lower()
+        if "%systemroot%" in low or "%windir%" in low or "%systemdrive%" in low:
+            has_system = True
+            break
+        if re.search(r"[\\/]windows[\\/](system32|system)?$", low):
+            has_system = True
+            break
+        if re.match(r"^[a-z]:[\\/]windows", low):
+            has_system = True
+            break
+    if not has_system:
+        return True, ("新的 Path 里找不到 Windows 系统目录（如 %SystemRoot%\\system32）。\n\n"
+                      "这通常意味着你误删了关键条目，写进去之后很多系统命令会直接失效。\n\n"
+                      "原值已自动备份，可以用【还原上次】撤回。")
+    return True, ""
+
+
+def write_var(name, value, scope, skip_backup=False):
     root = scope_root(scope)
     sub = scope_sub(scope)
+
+    # 先备份原始值；备份失败直接抛，绝不带着「没有备份」继续写
+    if not skip_backup:
+        save_var_backup(name, scope, "set")
 
     # 保留原有的可展开类型，避免 Path 里 %SystemRoot% 被写成死路径
     kind = winreg.REG_SZ
@@ -216,7 +353,9 @@ def write_var(name, value, scope):
         winreg.CloseKey(key)
 
 
-def delete_var(name, scope):
+def delete_var(name, scope, skip_backup=False):
+    if not skip_backup:
+        save_var_backup(name, scope, "delete")
     key = winreg.OpenKey(scope_root(scope), scope_sub(scope), 0, winreg.KEY_SET_VALUE)
     try:
         winreg.DeleteValue(key, name)
@@ -381,6 +520,8 @@ class App(object):
         self.menu.add_command(label="打开文件所在位置", command=self._open_selected_location)
         self.menu.add_command(label="修改值…", command=self.edit_value)
         self.menu.add_command(label="删除", command=self.delete_value)
+        self.menu.add_separator()
+        self.menu.add_command(label="↶ 还原上次改动", command=self.undo_last)
 
         # 底部
         footer = tk.Frame(root, bg=BG, height=68)
@@ -393,15 +534,19 @@ class App(object):
                      bg=BG, fg=TEXT).place(x=140, y=12, width=88, height=38)
         self._button(footer, "删除", self.delete_value, w=74, h=38,
                      bg=BG, fg=DANGER).place(x=236, y=12, width=74, height=38)
+        # 还原上一次改动：改错 Path 时的唯一退路
+        self.undo_btn = self._button(footer, "↶ 还原上次", self.undo_last, w=104, h=38,
+                                     bg=BG, fg=WARN)
+        self.undo_btn.place(x=316, y=12, width=104, height=38)
 
         self.apply_btn = self._button(footer, "应用", self.do_apply, w=88, h=38,
                                       bg=BG, fg=TEXT)
         self.apply_btn.place(relx=1.0, x=-20, y=12, anchor="ne", width=88, height=38)
 
         tk.Label(footer, textvariable=self.status_var, bg=BG, fg=SUB,
-                 font=(FONT_FAMILY, 9), anchor="w").place(x=330, y=12, width=430, height=24)
+                 font=(FONT_FAMILY, 9), anchor="w").place(x=432, y=12, width=400, height=24)
         tk.Label(footer, textvariable=self.count_var, bg=BG, fg=MUTED,
-                 font=(FONT_FAMILY, 9), anchor="w").place(x=330, y=38)
+                 font=(FONT_FAMILY, 9), anchor="w").place(x=432, y=38)
 
     def _button(self, parent, text, command, w=88, h=34, bg=BG, fg=TEXT):
         btn = tk.Button(parent, text=text, command=command, bg=bg, fg=fg,
@@ -698,15 +843,55 @@ class App(object):
 
     # ---------- 增删改 ----------
 
+    def _check_value_sane(self, name, value):
+        """写入前最后一道闸。返回 False 表示已拦下、不要继续写。"""
+        ok, hint = check_path_value_sane(name, value)
+        if not ok:
+            messagebox.showwarning("已拦截", hint, parent=self.root)
+            return False
+        if hint:
+            # Path 缺系统目录：默认拦下，用户坚持才放行
+            return messagebox.askyesno(
+                "Path 缺少系统目录", hint + "\n\n仍要写入吗？",
+                icon="warning", parent=self.root)
+        return True
+
+    def undo_last(self):
+        rows = load_backup_history()
+        if not rows:
+            self.tip("没有可还原的记录（还没改过任何变量）。")
+            return
+        last = rows[0]
+        if last.get("existed"):
+            what = "把 %s 变量「%s」恢复成原来的值：\n\n%s" % (
+                last.get("scope", ""), last.get("name", ""), last.get("value", ""))
+        else:
+            what = "删除 %s 变量「%s」（这次改动前它本来不存在）" % (
+                last.get("scope", ""), last.get("name", ""))
+        msg = ("将要还原 [%s] 的那次改动（%s）：\n\n%s\n\n继续吗？"
+               % (last.get("time", ""), last.get("action", ""), what))
+        if not messagebox.askyesno("还原上次改动", msg, icon="question", parent=self.root):
+            return
+        try:
+            info = undo_last_change()
+        except Exception as exc:
+            messagebox.showerror("还原失败", str(exc), parent=self.root)
+            return
+        self._reload()
+        self._mark_dirty("已还原：%s —— 点【应用】让它生效" % info)
+
     def add_var(self):
         r = self.show_var_dialog("添加环境变量")
         if not r:
+            return
+        if not self._check_value_sane(r["name"], r["value"]):
             return
         exist = find_one(r["name"], r["scope"])
         if exist:
             if r["name"].lower() == "path":
                 msg = ("「Path」已存在。直接覆盖会丢失原有的所有路径条目！\n\n"
-                       "确定要覆盖整个 Path 吗？")
+                       "确定要覆盖整个 Path 吗？\n\n"
+                       "（覆盖前的原值已自动备份，可用【还原上次】撤回）")
             else:
                 msg = ("变量「%s」已存在（%s级，当前值：%s）。\n\n要用新值覆盖吗？"
                        % (r["name"], r["scope"], exist["value"]))
@@ -735,6 +920,8 @@ class App(object):
         r = self.show_var_dialog("修改变量值", name=sel["name"], value=sel["value"],
                                  scope=sel["scope"], name_readonly=True)
         if not r:
+            return
+        if not self._check_value_sane(r["name"], r["value"]):
             return
         if r["scope"] == "系统":
             extra = ""
