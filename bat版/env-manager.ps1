@@ -63,6 +63,7 @@ function Save-VarBackup {
     param([string]$Name, [string]$Scope, [string]$Action)
 
     $old = Get-OneVar -Name $Name -Scope $Scope
+    $oldKind = if ($null -ne $old) { Get-VarValueKind -Name $Name -Scope $Scope } else { $null }
     $entry = [pscustomobject]@{
         time    = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
         name    = $Name
@@ -70,6 +71,7 @@ function Save-VarBackup {
         action  = $Action
         existed = [bool]$old
         value   = if ($old) { [string]$old.Value } else { '' }
+        type    = $oldKind
     }
 
     $list = @(Get-VarBackupList)
@@ -142,9 +144,11 @@ function Undo-LastVarChange {
     if ($list.Count -gt 1) { $rest = $list[1..($list.Count - 1)] }
 
     if ($last.existed) {
-        Write-EnvVar -Name $last.name -Value $last.value -Scope $last.scope
+        $vType = $null
+        if ($last.PSObject.Properties['type']) { $vType = $last.type }
+        Write-EnvVar -Name $last.name -Value $last.value -Scope $last.scope -SkipBackup -ValueType $vType
     } else {
-        Remove-EnvVar -Name $last.name -Scope $last.scope
+        Remove-EnvVar -Name $last.name -Scope $last.scope -SkipBackup
     }
 
     # 只有还原成功才把它从历史里去掉
@@ -273,8 +277,18 @@ function Set-CueText {
     } catch { }
 }
 
+function Get-VarValueKind {
+    <#  读变量原有的注册表类型编号（String=1 / ExpandString=2），读不到返回 $null。 #>
+    param([string]$Name, [string]$Scope)
+    try {
+        $key = (Get-ScopeRoot $Scope).OpenSubKey((Get-ScopeSub $Scope), $false)
+        if (-not $key) { return $null }
+        try { return [int]$key.GetValueKind($Name) } catch { return $null } finally { $key.Close() }
+    } catch { return $null }
+}
+
 function Write-EnvVar {
-    param([string]$Name, [string]$Value, [string]$Scope, [switch]$SkipBackup)
+    param([string]$Name, [string]$Value, [string]$Scope, [switch]$SkipBackup, $ValueType = $null)
 
     if ($Scope -eq '系统' -and -not $Script:IsAdmin) {
         throw '修改系统变量需要管理员权限，请点右上角“以管理员身份重启”。'
@@ -285,13 +299,26 @@ function Write-EnvVar {
     $key = (Get-ScopeRoot $Scope).OpenSubKey((Get-ScopeSub $Scope), $true)
     if (-not $key) { throw '无法打开注册表项（可能缺少权限）。' }
     try {
-        $kind = [Microsoft.Win32.RegistryValueKind]::String
-        $oldKind = $null
-        try { $oldKind = $key.GetValueKind($Name) } catch { }
-        if ($oldKind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString) {
-            $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
-        } elseif ($Value -match '%[^%]+%') {
-            $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+        $kind = $null
+        if ($null -ne $ValueType -and "$ValueType" -ne '') {
+            $vt = 0
+            if ([int]::TryParse([string]$ValueType, [ref]$vt) -and ($vt -eq 1 -or $vt -eq 2)) {
+                $kind = [Microsoft.Win32.RegistryValueKind]$vt
+            }
+        }
+        if ($null -eq $kind) {
+            # 已存在的值保留原有 String / ExpandString 类型；只有新值且含 %...% 才用 ExpandString
+            try {
+                $oldKind = $key.GetValueKind($Name)
+                if ($oldKind -eq [Microsoft.Win32.RegistryValueKind]::String -or
+                    $oldKind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString) {
+                    $kind = $oldKind
+                }
+            } catch { }
+        }
+        if ($null -eq $kind) {
+            if ($Value -match '%[^%]+%') { $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString }
+            else { $kind = [Microsoft.Win32.RegistryValueKind]::String }
         }
         $key.SetValue($Name, $Value, $kind)
     } finally { $key.Close() }
@@ -379,7 +406,8 @@ function Show-VarDialog {
 
     # 值输入框改成多行：Path 这类值经常上千字符，单行框只能横向滚动看不全。
     # 分号分隔的列表（Path 等）打开时拆成一行一条，保存时再合回去。
-    $Script:DlgIsList = ($ValueValue -like '*;*') -and ($ValueValue -notlike "*`n*")
+    # 只有 Path 路径列表才按分号拆行；普通变量含分号（如 A;;B、带空格）原样显示原样保存
+    $Script:DlgIsList = ($NameValue -ieq 'Path') -and ($ValueValue -like '*;*') -and ($ValueValue -notlike "*`n*")
     $txtValue = New-Object System.Windows.Forms.TextBox
     $txtValue.Location = New-Object System.Drawing.Point(24, 106)
     $txtValue.Size = New-Object System.Drawing.Size(396, 150)

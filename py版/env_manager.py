@@ -206,16 +206,22 @@ def find_one(name, scope):
 # 每次真正写注册表之前，先把「这个变量原来的值」记一条可读的 JSON。
 
 def load_backup_history():
-    """读历史（新的在前）。文件坏了就当空历史，不阻塞主流程。"""
-    for p in (BACKUP_FILE, BACKUP_MIRROR):
+    """读历史（新的在前）。主副本只读时改动可能只写进镜像，比较两份修改时间取最新可读记录。"""
+    best = None
+    for idx, p in enumerate((BACKUP_FILE, BACKUP_MIRROR)):
         try:
             with open(p, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            if isinstance(data, list):
-                return data
         except (OSError, ValueError):
             continue
-    return []
+        if isinstance(data, list):
+            try:
+                mtime = os.path.getmtime(p)
+            except OSError:
+                mtime = 0.0
+            if best is None or (mtime, idx) > (best[0], best[1]):
+                best = (mtime, idx, data)
+    return best[2] if best is not None else []
 
 
 def _save_backup_history(rows):
@@ -254,9 +260,25 @@ def read_raw_value(name, scope):
     return str(data)
 
 
+def read_raw_type(name, scope):
+    """读变量原有的注册表值类型（REG_SZ / REG_EXPAND_SZ），读不到返回 None。"""
+    try:
+        key = winreg.OpenKey(scope_root(scope), scope_sub(scope), 0, winreg.KEY_READ)
+    except OSError:
+        return None
+    try:
+        _, typ = winreg.QueryValueEx(key, name)
+        return typ
+    except OSError:
+        return None
+    finally:
+        winreg.CloseKey(key)
+
+
 def save_var_backup(name, scope, action):
     """记录一条修改前快照。existed=False 表示原本不存在（还原时应删掉）。"""
     old = read_raw_value(name, scope)
+    old_type = read_raw_type(name, scope) if old is not None else None
     entry = {
         "time": time.strftime("%Y-%m-%d %H:%M:%S"),
         "name": name,
@@ -264,6 +286,7 @@ def save_var_backup(name, scope, action):
         "action": action,
         "existed": old is not None,
         "value": old if old is not None else "",
+        "type": old_type,
     }
     rows = load_backup_history()
     rows.insert(0, entry)
@@ -271,19 +294,33 @@ def save_var_backup(name, scope, action):
     return entry
 
 
+def _is_value_missing_error(exc):
+    """区分「值本来就不存在」（winerror 2）与权限不足等真实失败。"""
+    if isinstance(exc, FileNotFoundError):
+        return True
+    winerror = getattr(exc, "winerror", None)
+    if winerror is not None:
+        return winerror == 2
+    return getattr(exc, "errno", None) == 2
+
+
 def undo_last_change():
-    """还原最近一次改动。返回说明文本；没有记录时返回 None。"""
+    """还原最近一次改动。返回说明文本；没有记录时返回 None。失败抛异常并保留记录。"""
     rows = load_backup_history()
     if not rows:
         return None
     last, rest = rows[0], rows[1:]
     if last.get("existed"):
-        write_var(last["name"], last.get("value", ""), last["scope"], skip_backup=True)
+        write_var(last["name"], last.get("value", ""), last["scope"], skip_backup=True,
+                  value_type=last.get("type"))
     else:
         try:
             delete_var(last["name"], last["scope"], skip_backup=True)
-        except OSError:
-            pass      # 本来就不存在，删失败无所谓
+        except OSError as exc:
+            if not _is_value_missing_error(exc):
+                raise
+            if read_raw_value(last["name"], last["scope"]) is not None:
+                raise
     _save_backup_history(rest)
     return "[%s] %s 变量 %s 已%s" % (
         last.get("time", ""), last.get("scope", ""), last.get("name", ""),
@@ -322,7 +359,7 @@ def check_path_value_sane(name, value):
     return True, ""
 
 
-def write_var(name, value, scope, skip_backup=False):
+def write_var(name, value, scope, skip_backup=False, value_type=None):
     root = scope_root(scope)
     sub = scope_sub(scope)
 
@@ -330,21 +367,31 @@ def write_var(name, value, scope, skip_backup=False):
     if not skip_backup:
         save_var_backup(name, scope, "set")
 
-    # 保留原有的可展开类型，避免 Path 里 %SystemRoot% 被写成死路径
-    kind = winreg.REG_SZ
-    try:
-        rk = winreg.OpenKey(root, sub, 0, winreg.KEY_READ)
+    # 类型优先级：撤销记录的原类型 > 注册表现有类型 > 新变量按 %...% 推断。
+    # 保留 REG_SZ 原类型，避免字面量 %TEMP% 被改成 REG_EXPAND_SZ 后在新进程里被展开。
+    kind = None
+    if value_type is not None:
         try:
-            _, old_type = winreg.QueryValueEx(rk, name)
-            if old_type == winreg.REG_EXPAND_SZ:
-                kind = winreg.REG_EXPAND_SZ
+            vt = int(value_type)
+            if vt in (winreg.REG_SZ, winreg.REG_EXPAND_SZ):
+                kind = vt
+        except (TypeError, ValueError):
+            kind = None
+    if kind is None:
+        try:
+            rk = winreg.OpenKey(root, sub, 0, winreg.KEY_READ)
+            try:
+                _, old_type = winreg.QueryValueEx(rk, name)
+                if old_type in (winreg.REG_SZ, winreg.REG_EXPAND_SZ):
+                    kind = old_type
+            except OSError:
+                pass
+            finally:
+                winreg.CloseKey(rk)
         except OSError:
             pass
-        winreg.CloseKey(rk)
-    except OSError:
-        pass
-    if kind != winreg.REG_EXPAND_SZ and re.search(r"%[^%]+%", value):
-        kind = winreg.REG_EXPAND_SZ
+    if kind is None:
+        kind = winreg.REG_EXPAND_SZ if re.search(r"%[^%]+%", value) else winreg.REG_SZ
 
     key = winreg.OpenKey(root, sub, 0, winreg.KEY_SET_VALUE)
     try:
@@ -365,6 +412,11 @@ def delete_var(name, scope, skip_backup=False):
 
 def expand(value):
     return os.path.expandvars(value)
+
+
+def is_semicolon_list(name, value):
+    """是否按分号列表拆成多行编辑：仅限 Path 路径列表，普通变量里的分号属于内容本身。"""
+    return (name or "").strip().lower() == "path" and ";" in value and "\n" not in value
 
 
 def open_location(value):
@@ -760,7 +812,7 @@ class App(object):
 
         # Path 这类「分号分隔的列表」，打开时拆成一行一条，读起来清楚得多；
         # 保存时再合回分号。普通值（没有分号）原样显示，不受影响。
-        is_list_value = (";" in value) and ("\n" not in value)
+        is_list_value = is_semicolon_list(name, value)
         if is_list_value:
             for part in value.split(";"):
                 value_entry.insert("end", part + "\n")
