@@ -604,9 +604,16 @@ function Mark-Dirty {
     Show-Tip $Message $Script:ColorWarn
 }
 
+$Script:LastRegEnvKeys = @{}
+try {
+    foreach ($s in @('系统', '用户')) {
+        foreach ($item in @(Get-ScopeVars $s)) { $Script:LastRegEnvKeys[$item.Name.ToUpperInvariant()] = $true }
+    }
+} catch { }
+
 function Sync-ProcessEnvironment {
     <#  从注册表刷新当前进程的用户/系统环境变量，避免修改并应用后本窗口展开 %VAR% 仍用启动旧快照。
-        同名用户级覆盖系统级（Path 按系统+用户拼接）；注册表之外的进程私有变量不删除。 #>
+        同名用户级覆盖系统级（Path 按系统+用户拼接）；删除/撤销的注册表变量同步移除，进程私有变量不删除。 #>
     try {
         $raw = @{}
         foreach ($item in @(Get-ScopeVars '系统')) {
@@ -627,6 +634,13 @@ function Sync-ProcessEnvironment {
         foreach ($k in [Environment]::GetEnvironmentVariables('Process').Keys) {
             $resolved[$k.ToString().ToUpperInvariant()] = [string][Environment]::GetEnvironmentVariable($k.ToString(), 'Process')
         }
+        $removedKeys = @($Script:LastRegEnvKeys.Keys | Where-Object { -not $raw.ContainsKey($_) })
+        foreach ($k in $removedKeys) {
+            [Environment]::SetEnvironmentVariable($k, $null, 'Process')
+            $resolved.Remove($k)
+        }
+        $Script:LastRegEnvKeys = @{}
+        foreach ($k in $raw.Keys) { $Script:LastRegEnvKeys[$k] = $true }
         foreach ($k in $raw.Keys) { $resolved[$k] = $raw[$k] }
         $pattern = [regex]'%([^%]+)%'
         $evaluator = {

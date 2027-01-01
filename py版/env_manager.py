@@ -410,9 +410,26 @@ def delete_var(name, scope, skip_backup=False):
         winreg.CloseKey(key)
 
 
+def _read_reg_key_names():
+    names = set()
+    try:
+        for scope in ("系统", "用户"):
+            for item in read_scope(scope):
+                names.add(str(item["name"]).upper())
+    except Exception:
+        pass
+    return names
+
+
+# 记录启动时及上次同步时注册表管理的键名集合（仅注册表键名，不含进程私有变量）
+_LAST_REG_ENV_KEYS = _read_reg_key_names()
+
+
 def sync_process_env():
     """从注册表刷新当前进程的用户/系统环境变量，避免修改后本窗口展开仍用启动旧快照。
-    同名用户级覆盖系统级（Path 按系统+用户拼接）；注册表之外的进程私有变量不删除。"""
+    同名用户级覆盖系统级（Path 按系统+用户拼接）；删除或撤销新建的注册表变量同步移除，
+    从未进入注册表集合的进程私有变量不删除。"""
+    global _LAST_REG_ENV_KEYS
     raw = {}
     try:
         for scope in ("系统", "用户"):
@@ -427,8 +444,19 @@ def sync_process_env():
     if not raw:
         return False
 
+    current_keys = set(raw.keys())
+    removed_keys = _LAST_REG_ENV_KEYS - current_keys
+    for k in removed_keys:
+        try:
+            os.environ.pop(k, None)
+        except (OSError, ValueError):
+            pass
+
     resolved = {k.upper(): str(v) for k, v in os.environ.items()}
+    for k in removed_keys:
+        resolved.pop(k, None)
     resolved.update(raw)
+    _LAST_REG_ENV_KEYS = current_keys
     pattern = re.compile(r"%([^%]+)%")
 
     def repl(match):
