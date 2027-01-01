@@ -604,8 +604,57 @@ function Mark-Dirty {
     Show-Tip $Message $Script:ColorWarn
 }
 
+function Sync-ProcessEnvironment {
+    <#  从注册表刷新当前进程的用户/系统环境变量，避免修改并应用后本窗口展开 %VAR% 仍用启动旧快照。
+        同名用户级覆盖系统级（Path 按系统+用户拼接）；注册表之外的进程私有变量不删除。 #>
+    try {
+        $raw = @{}
+        foreach ($item in @(Get-ScopeVars '系统')) {
+            $raw[$item.Name.ToUpperInvariant()] = [string]$item.Value
+        }
+        foreach ($item in @(Get-ScopeVars '用户')) {
+            $name = $item.Name.ToUpperInvariant()
+            $val = [string]$item.Value
+            if ($name -eq 'PATH' -and $raw.ContainsKey($name) -and $val -and $raw[$name]) {
+                $raw[$name] = $raw[$name].TrimEnd(';') + ';' + $val.TrimStart(';')
+            } else {
+                $raw[$name] = $val
+            }
+        }
+        if ($raw.Count -eq 0) { return }
+
+        $resolved = @{}
+        foreach ($k in [Environment]::GetEnvironmentVariables('Process').Keys) {
+            $resolved[$k.ToString().ToUpperInvariant()] = [string][Environment]::GetEnvironmentVariable($k.ToString(), 'Process')
+        }
+        foreach ($k in $raw.Keys) { $resolved[$k] = $raw[$k] }
+        $pattern = [regex]'%([^%]+)%'
+        $evaluator = {
+            param($m)
+            $key = $m.Groups[1].Value.ToUpperInvariant()
+            if ($resolved.ContainsKey($key)) { return [string]$resolved[$key] }
+            return $m.Value
+        }
+        for ($pass = 0; $pass -lt 8; $pass++) {
+            $changed = $false
+            foreach ($k in @($raw.Keys)) {
+                $expanded = $pattern.Replace([string]$raw[$k], [System.Text.RegularExpressions.MatchEvaluator]$evaluator)
+                if ($expanded -ne $resolved[$k]) {
+                    $resolved[$k] = $expanded
+                    $changed = $true
+                }
+            }
+            if (-not $changed) { break }
+        }
+        foreach ($k in $raw.Keys) {
+            [Environment]::SetEnvironmentVariable($k, [string]$resolved[$k], 'Process')
+        }
+    } catch { }
+}
+
 function Do-Apply {
     Send-EnvChanged
+    Sync-ProcessEnvironment
     $Script:Dirty = $false
     $Script:BtnApply.Text = '应用'
     $Script:BtnApply.BackColor = $Script:ColorBg
@@ -774,6 +823,7 @@ function Confirm-SystemWrite {
 function Open-VarLocation {
     param([string]$Value)
 
+    Sync-ProcessEnvironment
     $raw = [Environment]::ExpandEnvironmentVariables([string]$Value)
     $parts = @()
     if ($raw -match ';') {

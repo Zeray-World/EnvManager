@@ -410,7 +410,50 @@ def delete_var(name, scope, skip_backup=False):
         winreg.CloseKey(key)
 
 
+def sync_process_env():
+    """从注册表刷新当前进程的用户/系统环境变量，避免修改后本窗口展开仍用启动旧快照。
+    同名用户级覆盖系统级（Path 按系统+用户拼接）；注册表之外的进程私有变量不删除。"""
+    raw = {}
+    try:
+        for scope in ("系统", "用户"):
+            for item in read_scope(scope):
+                key = item["name"].upper()
+                value = item["value"]
+                if scope == "用户" and key == "PATH" and key in raw and value and raw[key]:
+                    value = raw[key].rstrip(";") + ";" + value.lstrip(";")
+                raw[key] = value
+    except Exception:
+        return False
+    if not raw:
+        return False
+
+    resolved = {k.upper(): str(v) for k, v in os.environ.items()}
+    resolved.update(raw)
+    pattern = re.compile(r"%([^%]+)%")
+
+    def repl(match):
+        return resolved.get(match.group(1).upper(), match.group(0))
+
+    for _ in range(8):
+        changed = False
+        for key, value in raw.items():
+            expanded = pattern.sub(repl, value)
+            if expanded != resolved.get(key):
+                resolved[key] = expanded
+                changed = True
+        if not changed:
+            break
+
+    for key in raw:
+        try:
+            os.environ[key] = resolved[key]
+        except (OSError, ValueError):
+            pass
+    return True
+
+
 def expand(value):
+    sync_process_env()
     return os.path.expandvars(value)
 
 
@@ -694,6 +737,7 @@ class App(object):
 
     def do_apply(self, silent=False):
         broadcast_change()
+        sync_process_env()
         self.dirty = False
         self.apply_btn.configure(text="应用", bg=BG, fg=TEXT, activebackground=BG)
         self._reload()
